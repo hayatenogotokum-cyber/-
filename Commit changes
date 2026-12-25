@@ -1,0 +1,310 @@
+
+import streamlit as st
+import numpy as np
+import cv2
+from PIL import Image
+import pandas as pd
+
+# ==========================================
+# FX CHART AI Ver.1
+# 画像からローソク足の色と並びを分析する
+# ==========================================
+
+st.set_page_config(
+    page_title="FX Chart AI",
+    page_icon="📈",
+    layout="wide"
+)
+
+st.title("📈 FX Chart AI")
+st.caption("Candlestick Image Analysis System Ver.1")
+
+st.info(
+    "このバージョンは画像処理による試作です。"
+    "実際の売買判断や価格予測を行うものではありません。"
+)
+
+# ------------------------------------------
+# サイドバー
+# ------------------------------------------
+
+st.sidebar.header("分析設定")
+
+bullish_color = st.sidebar.selectbox(
+    "陽線の色",
+    ["緑", "赤", "青"]
+)
+
+recent_count = st.sidebar.slider(
+    "直近何本を分析するか",
+    5, 50, 20
+)
+
+# ------------------------------------------
+# 画像アップロード
+# ------------------------------------------
+
+uploaded_file = st.file_uploader(
+    "FXチャート画像をアップロード",
+    type=["png", "jpg", "jpeg"]
+)
+
+if uploaded_file is None:
+    st.warning("チャート画像をアップロードしてください。")
+    st.stop()
+
+image = Image.open(uploaded_file).convert("RGB")
+
+img = np.array(image)
+
+st.subheader("アップロードしたチャート")
+
+st.image(img, use_container_width=True)
+
+# ------------------------------------------
+# 画像処理
+# ------------------------------------------
+
+hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+
+h, w = hsv.shape[:2]
+
+# 大きすぎる画像を縮小
+if w > 1600:
+    scale = 1600 / w
+    img = cv2.resize(
+        img,
+        (int(w * scale), int(h * scale))
+    )
+    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+    h, w = hsv.shape[:2]
+
+# 色の抽出
+red1 = cv2.inRange(
+    hsv, np.array([0, 65, 50]),
+    np.array([12, 255, 255])
+)
+
+red2 = cv2.inRange(
+    hsv, np.array([168, 65, 50]),
+    np.array([179, 255, 255])
+)
+
+red_mask = cv2.bitwise_or(red1, red2)
+
+green_mask = cv2.inRange(
+    hsv, np.array([35, 65, 50]),
+    np.array([95, 255, 255])
+)
+
+blue_mask = cv2.inRange(
+    hsv, np.array([90, 65, 50]),
+    np.array([135, 255, 255])
+)
+
+masks = {
+    "赤": red_mask,
+    "緑": green_mask,
+    "青": blue_mask
+}
+
+# ------------------------------------------
+# 陽線・陰線の設定
+# ------------------------------------------
+
+bearish_color = {
+    "赤": "緑",
+    "緑": "赤",
+    "青": "赤"
+}[bullish_color]
+
+bull_mask = masks[bullish_color]
+bear_mask = masks[bearish_color]
+
+# ------------------------------------------
+# ローソク足候補の検出
+# ------------------------------------------
+
+# 横方向の色付きピクセルを調査
+bull_pixels = np.count_nonzero(
+    bull_mask > 0, axis=0
+)
+
+bear_pixels = np.count_nonzero(
+    bear_mask > 0, axis=0
+)
+
+active_columns = (
+    (bull_pixels + bear_pixels) >= 2
+)
+
+# 隣り合う列をグループ化
+groups = []
+start = None
+last = None
+
+for x in range(w):
+    if active_columns[x]:
+        if start is None:
+            start = x
+        last = x
+    else:
+        if start is not None:
+            if last - start >= 1:
+                groups.append((start, last))
+            start = None
+            last = None
+
+if start is not None:
+    groups.append((start, last))
+
+# 小さすぎるグループを除外
+candidates = []
+
+for x1, x2 in groups:
+    width = x2 - x1 + 1
+
+    if width < 2 or width > 35:
+        continue
+
+    b = int(np.count_nonzero(
+        bull_mask[:, x1:x2+1]
+    ))
+
+    s = int(np.count_nonzero(
+        bear_mask[:, x1:x2+1]
+    ))
+
+    total = b + s
+
+    if total < 4:
+        continue
+
+    if b > s:
+        direction = "陽線候補"
+    elif s > b:
+        direction = "陰線候補"
+    else:
+        direction = "判定不能"
+
+    candidates.append({
+        "位置": (x1, x2),
+        "陽線ピクセル": b,
+        "陰線ピクセル": s,
+        "判定": direction
+    })
+
+# ------------------------------------------
+# 分析結果
+# ------------------------------------------
+
+st.divider()
+st.subheader("分析結果")
+
+if len(candidates) == 0:
+    st.error(
+        "ローソク足候補を検出できませんでした。"
+        "画像の色や背景を変更して試してください。"
+    )
+    st.stop()
+
+df = pd.DataFrame(candidates)
+
+recent = df.tail(recent_count)
+
+bull_count = int(
+    (recent["判定"] == "陽線候補").sum()
+)
+
+bear_count = int(
+    (recent["判定"] == "陰線候補").sum()
+)
+
+unknown_count = len(recent) - bull_count - bear_count
+
+c1, c2, c3 = st.columns(3)
+
+c1.metric("検出候補数", len(candidates))
+c2.metric("陽線候補", bull_count)
+c3.metric("陰線候補", bear_count)
+
+st.write("### 直近の色の傾向")
+
+total = bull_count + bear_count
+
+if total > 0:
+    bull_ratio = bull_count / total * 100
+    bear_ratio = bear_count / total * 100
+
+    st.progress(bull_ratio / 100)
+
+    st.write(
+        f"陽線候補の割合：{bull_ratio:.1f}%"
+    )
+
+    st.write(
+        f"陰線候補の割合：{bear_ratio:.1f}%"
+    )
+else:
+    st.warning("方向を分類できる候補がありません。")
+
+st.write("### 直近の並び")
+
+sequence = []
+
+for _, row in recent.iterrows():
+    if row["判定"] == "陽線候補":
+        sequence.append("🟢")
+    elif row["判定"] == "陰線候補":
+        sequence.append("🔴")
+    else:
+        sequence.append("⚪")
+
+st.markdown(
+    " ".join(sequence)
+)
+
+st.write("### 検出データ")
+
+st.dataframe(
+    df.drop(columns=["位置"]),
+    use_container_width=True
+)
+
+# ------------------------------------------
+# 検出位置を画像に表示
+# ------------------------------------------
+
+result_img = img.copy()
+
+for candle in candidates:
+    x1, x2 = candle["位置"]
+
+    color = (
+        (0, 255, 0)
+        if candle["判定"] == "陽線候補"
+        else (255, 0, 0)
+    )
+
+    cv2.rectangle(
+        result_img,
+        (x1, 0),
+        (x2, h - 1),
+        color,
+        1
+    )
+
+st.write("### 検出位置の確認")
+
+st.image(
+    result_img,
+    use_container_width=True
+)
+
+st.caption(
+    "注意：色の付いた線やインジケーターも"
+    "検出される可能性があります。"
+    "検出候補は実際のローソク足と一致するとは限りません。"
+)
+
+st.success("画像分析が終了しました。")
